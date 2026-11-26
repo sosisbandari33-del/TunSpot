@@ -9,11 +9,16 @@ class ClientSessionInfo {
   int bytesUploaded = 0;
   int activeConnections = 0;
   bool isBlocked = false;
+  bool isAuthorized = true;
+  bool isPendingApproval = false;
   final DateTime firstSeen;
   DateTime lastActive;
 
-  ClientSessionInfo({required this.ip})
-      : firstSeen = DateTime.now(),
+  ClientSessionInfo({
+    required this.ip,
+    this.isAuthorized = true,
+    this.isPendingApproval = false,
+  })  : firstSeen = DateTime.now(),
         lastActive = DateTime.now();
 
   int get totalBytes => bytesDownloaded + bytesUploaded;
@@ -25,10 +30,13 @@ class ProxyEngine {
   Timer? _speedTimer;
 
   bool _isRunning = false;
-  String _bindHost = '0.0.0.0';
   String _displayHost = '192.168.43.1';
   int _httpPort = 10808;
   int _socksPort = 10809;
+
+  /// Module 12: Security — Optional 4-digit PIN & Manual Device Approval
+  String securityPin = '';
+  bool requireManualApproval = false;
 
   int totalBytesDownloaded = 0;
   int totalBytesUploaded = 0;
@@ -51,17 +59,24 @@ class ProxyEngine {
   String get displayHost => _displayHost;
   int get httpPort => _httpPort;
   int get socksPort => _socksPort;
+  bool get isPinEnabled => securityPin.trim().isNotEmpty;
 
-  int get activeClientsCount =>
-      clients.values.where((c) => !c.isBlocked).length;
+  int get activeClientsCount => clients.values
+      .where((c) => !c.isBlocked && c.isAuthorized && !c.isPendingApproval)
+      .length;
+
+  int get pendingApprovalCount =>
+      clients.values.where((c) => c.isPendingApproval).length;
 
   int get totalActiveConnections =>
       clients.values.fold(0, (sum, c) => sum + c.activeConnections);
 
   String get pacUrl => 'http://$_displayHost:$_httpPort/proxy.pac';
   String get portalUrl => 'http://$_displayHost:$_httpPort/';
-  String get pairingUri =>
-      'tunspot://$_displayHost:$_httpPort?socks=$_socksPort';
+  String get pairingUri {
+    final pinQuery = isPinEnabled ? '&pin=${securityPin.trim()}' : '';
+    return 'tunspot://$_displayHost:$_httpPort?socks=$_socksPort$pinQuery';
+  }
 
   void addLog(String message) {
     final now = DateTime.now();
@@ -78,6 +93,8 @@ class ProxyEngine {
     required String displayHost,
     int httpPort = 10808,
     int socksPort = 10809,
+    String pin = '',
+    bool manualApproval = false,
   }) async {
     if (_isRunning) {
       await stop();
@@ -86,6 +103,8 @@ class ProxyEngine {
     _displayHost = displayHost;
     _httpPort = httpPort;
     _socksPort = socksPort;
+    securityPin = pin.trim();
+    requireManualApproval = manualApproval;
 
     try {
       _httpServer = await ServerSocket.bind(
@@ -128,8 +147,11 @@ class ProxyEngine {
         onStateChanged?.call();
       });
 
+      final secLabel = isPinEnabled
+          ? ' [PIN Protected: $securityPin]'
+          : (requireManualApproval ? ' [Manual Approval ON]' : '');
       addLog(
-          'TunSpot started on $_displayHost (HTTP: $_httpPort, SOCKS5: $_socksPort)');
+          'TunSpot started on $_displayHost (HTTP: $_httpPort, SOCKS5: $_socksPort)$secLabel');
       onStateChanged?.call();
     } catch (e) {
       addLog('Failed to start proxy server: $e');
@@ -158,9 +180,23 @@ class ProxyEngine {
     final client = clients[ip];
     if (client != null) {
       client.isBlocked = !client.isBlocked;
-      addLog(client.isBlocked
-          ? 'Blocked client $ip'
-          : 'Unblocked client $ip');
+      if (!client.isBlocked) {
+        client.isPendingApproval = false;
+        client.isAuthorized = true;
+      }
+      addLog(
+          client.isBlocked ? 'Blocked client $ip' : 'Unblocked client $ip');
+      onStateChanged?.call();
+    }
+  }
+
+  void approveClient(String ip) {
+    final client = clients[ip];
+    if (client != null) {
+      client.isPendingApproval = false;
+      client.isAuthorized = true;
+      client.isBlocked = false;
+      addLog('Approved client device: $ip');
       onStateChanged?.call();
     }
   }
@@ -178,9 +214,25 @@ class ProxyEngine {
 
   ClientSessionInfo _getOrCreateClient(String ip) {
     return clients.putIfAbsent(ip, () {
-      addLog('New device connected: $ip');
-      return ClientSessionInfo(ip: ip);
+      final isLocal = ip == '127.0.0.1' || ip == _displayHost;
+      final needsPin = isPinEnabled && !isLocal;
+      final needsApproval = requireManualApproval && !isLocal;
+      addLog(needsPin || needsApproval
+          ? 'New device detected ($ip) — awaiting PIN/approval'
+          : 'New device connected: $ip');
+      return ClientSessionInfo(
+        ip: ip,
+        isAuthorized: !needsPin,
+        isPendingApproval: needsApproval,
+      );
     });
+  }
+
+  bool _isClientAllowed(ClientSessionInfo client) {
+    if (client.isBlocked) return false;
+    if (client.isPendingApproval) return false;
+    if (isPinEnabled && !client.isAuthorized) return false;
+    return true;
   }
 
   void _recordUpload(ClientSessionInfo client, int bytes) {
@@ -196,7 +248,7 @@ class ProxyEngine {
   }
 
   // ===========================================================================
-  // HTTP CONNECT / HTTP Forward Proxy + PAC & Web Onboarding Server
+  // HTTP CONNECT / HTTP Forward Proxy + PAC, Auth & Web Onboarding Server
   // ===========================================================================
   void _handleHttpClient(Socket clientSocket) {
     final clientIp = clientSocket.remoteAddress.address;
@@ -260,15 +312,40 @@ class ProxyEngine {
           final method = firstLineParts[0].toUpperCase();
           final target = firstLineParts[1];
 
-          // Check if request is a direct local request to PAC, Ping, or Portal
+          // Check if client sent X-TunSpot-Pin or Proxy-Authorization header
+          if (isPinEnabled && !clientInfo.isAuthorized) {
+            for (final line in lines) {
+              final lower = line.toLowerCase();
+              if (lower.startsWith('x-tunspot-pin:')) {
+                final submittedPin = line.split(':').last.trim();
+                if (submittedPin == securityPin) {
+                  clientInfo.isAuthorized = true;
+                  addLog('Client $clientIp authenticated via header PIN.');
+                }
+              }
+            }
+          }
+
+          // Local web endpoints (/proxy.pac, /tunspot-ping, /tunspot-auth, /)
+          // are always reachable so the client can authenticate or download PAC
           if (target.startsWith('/')) {
-            await _handleLocalWebRequest(clientSocket, target);
+            await _handleLocalWebRequest(clientSocket, clientInfo, target);
+            cleanup();
+            return;
+          }
+
+          // Enforce PIN & Manual Approval before opening outbound tunnel
+          if (!_isClientAllowed(clientInfo)) {
+            final msg = clientInfo.isPendingApproval
+                ? 'HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nTunSpot: Waiting for host approval on sender device.'
+                : 'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="TunSpot PIN"\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nTunSpot: PIN authentication required. Open http://$_displayHost:$_httpPort/ to enter PIN.';
+            clientSocket.add(utf8.encode(msg));
+            await clientSocket.flush();
             cleanup();
             return;
           }
 
           if (method == 'CONNECT') {
-            // HTTPS Tunnel: CONNECT host:port HTTP/1.1
             final hostPort = target.split(':');
             final host = hostPort[0];
             final port =
@@ -281,7 +358,7 @@ class ProxyEngine {
                 timeout: const Duration(seconds: 10),
               );
               clientSocket.add(utf8.encode(
-                  'HTTP/1.1 200 Connection Established\r\nProxy-Agent: TunSpot/1.0\r\n\r\n'));
+                  'HTTP/1.1 200 Connection Established\r\nProxy-Agent: TunSpot/2.0\r\n\r\n'));
 
               if (remainingBytes.isNotEmpty) {
                 remoteSocket!.add(remainingBytes);
@@ -303,7 +380,6 @@ class ProxyEngine {
               cleanup();
             }
           } else {
-            // Standard HTTP Forward Proxy
             Uri? uri = Uri.tryParse(target);
             if (uri == null || uri.host.isEmpty) {
               cleanup();
@@ -358,7 +434,6 @@ class ProxyEngine {
             }
           }
         } else {
-          // Stream subsequent tunnel chunks
           if (remoteSocket != null) {
             _recordUpload(clientInfo, data.length);
             remoteSocket!.add(data);
@@ -372,8 +447,14 @@ class ProxyEngine {
   }
 
   Future<void> _handleLocalWebRequest(
-      Socket clientSocket, String targetPath) async {
-    if (targetPath.startsWith('/proxy.pac')) {
+    Socket clientSocket,
+    ClientSessionInfo clientInfo,
+    String targetPath,
+  ) async {
+    final parsedUri = Uri.tryParse('http://localhost$targetPath');
+    final pathOnly = parsedUri?.path ?? targetPath;
+
+    if (pathOnly == '/proxy.pac') {
       final pacContent = '''
 function FindProxyForURL(url, host) {
   if (isPlainHostName(host) ||
@@ -400,12 +481,13 @@ function FindProxyForURL(url, host) {
       return;
     }
 
-    if (targetPath.startsWith('/tunspot-ping')) {
+    if (pathOnly == '/tunspot-ping') {
       final jsonStr = jsonEncode({
         'app': 'TunSpot',
         'host': _displayHost,
         'httpPort': _httpPort,
         'socksPort': _socksPort,
+        'pinRequired': isPinEnabled,
         'status': 'active',
       });
       final body = utf8.encode(jsonStr);
@@ -422,7 +504,66 @@ function FindProxyForURL(url, host) {
       return;
     }
 
-    // Serve Glassmorphism Web Setup Portal for iPhone / Windows / Smart TV browsers
+    if (pathOnly == '/tunspot-auth') {
+      final submittedPin = parsedUri?.queryParameters['pin']?.trim() ?? '';
+      final ok = !isPinEnabled || submittedPin == securityPin;
+      if (ok) {
+        clientInfo.isAuthorized = true;
+        addLog('Device ${clientInfo.ip} unlocked with valid PIN.');
+        onStateChanged?.call();
+      } else {
+        addLog('Device ${clientInfo.ip} entered wrong PIN ($submittedPin).');
+      }
+      final jsonStr = jsonEncode({
+        'authorized': ok && !clientInfo.isPendingApproval,
+        'pendingApproval': clientInfo.isPendingApproval,
+        'message': ok
+            ? (clientInfo.isPendingApproval
+                ? 'رمز تایید شد. منتظر تایید دستی در گوشی فرستنده...'
+                : 'احراز هویت با موفقیت انجام شد! دستگاه شما به VPN متصل شد.')
+            : 'کد PIN وارد شده اشتباه است.',
+      });
+      final body = utf8.encode(jsonStr);
+      final header = utf8.encode(
+        'HTTP/1.1 ${ok ? '200 OK' : '401 Unauthorized'}\r\n'
+        'Content-Type: application/json; charset=utf-8\r\n'
+        'Access-Control-Allow-Origin: *\r\n'
+        'Content-Length: ${body.length}\r\n'
+        'Connection: close\r\n\r\n',
+      );
+      clientSocket.add(header);
+      clientSocket.add(body);
+      await clientSocket.flush();
+      return;
+    }
+
+    // Check if web portal submitted ?pin=...
+    if (parsedUri != null && parsedUri.queryParameters.containsKey('pin')) {
+      final submittedPin = parsedUri.queryParameters['pin']?.trim() ?? '';
+      if (!isPinEnabled || submittedPin == securityPin) {
+        clientInfo.isAuthorized = true;
+        addLog('Device ${clientInfo.ip} authenticated via Web Portal.');
+        onStateChanged?.call();
+      }
+    }
+
+    final authBadge = _isClientAllowed(clientInfo)
+        ? '<span class="badge" style="color:#10b981;background:rgba(16,185,129,0.16)">● دستگاه شما مجاز و متصل است</span>'
+        : '<span class="badge" style="color:#ff9f43;background:rgba(255,159,67,0.16)">🔒 نیازمند وارد کردن کد امنیتی PIN</span>';
+
+    final pinFormHtml = (isPinEnabled && !clientInfo.isAuthorized)
+        ? '''
+    <form method="GET" action="/" style="margin: 14px 0;">
+      <input type="password" name="pin" placeholder="کد PIN چهاررقمی را وارد کنید"
+        style="padding:10px 14px;border-radius:10px;border:1px solid #00d2ff;background:#0a0f1e;color:#fff;width:65%;" />
+      <button type="submit"
+        style="padding:10px 16px;border-radius:10px;border:none;background:#ff7a18;color:#fff;font-weight:bold;cursor:pointer;">
+        تایید PIN
+      </button>
+    </form>
+'''
+        : '';
+
     final html = '''
 <!DOCTYPE html>
 <html lang="fa" dir="rtl">
@@ -461,8 +602,6 @@ function FindProxyForURL(url, host) {
     }
     .badge {
       display: inline-block;
-      background: rgba(0, 210, 255, 0.15);
-      color: #00d2ff;
       padding: 4px 12px;
       border-radius: 99px;
       font-size: 13px;
@@ -490,9 +629,10 @@ function FindProxyForURL(url, host) {
 </head>
 <body>
   <div class="card">
-    <span class="badge">● TunSpot VPN Hotspot Active</span>
-    <h1>TunSpot</h1>
-    <p>اتصال شما به هات‌اسپات برقرار است. برای عبور اینترنت از VPN، اطلاعات زیر را در برنامه TunSpot یا تنظیمات پروکسی وای‌فای وارد کنید:</p>
+    $authBadge
+    <h1>TunSpot v2.0</h1>
+    <p>اتصال شما به هات‌اسپات برقرار است. اطلاعات اتصال دستگاه شما (${clientInfo.ip}):</p>
+    $pinFormHtml
     <div class="box">
       <div><strong>Server IP:</strong> $_displayHost</div>
       <div><strong>HTTP Port:</strong> $_httpPort</div>
@@ -538,7 +678,7 @@ function FindProxyForURL(url, host) {
     final clientIp = clientSocket.remoteAddress.address;
     final clientInfo = _getOrCreateClient(clientIp);
 
-    if (clientInfo.isBlocked) {
+    if (!_isClientAllowed(clientInfo)) {
       clientSocket.destroy();
       return;
     }
@@ -546,7 +686,7 @@ function FindProxyForURL(url, host) {
     clientInfo.activeConnections++;
     Socket? remoteSocket;
     StreamSubscription<Uint8List>? clientSub;
-    int stage = 0; // 0 = greeting, 1 = request, 2 = streaming
+    int stage = 0;
     final List<int> buffer = [];
 
     void cleanup() {
@@ -560,7 +700,7 @@ function FindProxyForURL(url, host) {
 
     clientSub = clientSocket.listen(
       (Uint8List data) async {
-        if (clientInfo.isBlocked) {
+        if (!_isClientAllowed(clientInfo)) {
           cleanup();
           return;
         }
@@ -586,7 +726,6 @@ function FindProxyForURL(url, host) {
           if (buffer.length < 2 + nMethods) return;
           buffer.removeRange(0, 2 + nMethods);
 
-          // Respond: SOCKS5, No Authentication Required (0x00)
           clientSocket.add(const [0x05, 0x00]);
           stage = 1;
         }
@@ -598,7 +737,6 @@ function FindProxyForURL(url, host) {
           final atyp = buffer[3];
 
           if (ver != 0x05 || cmd != 0x01) {
-            // Only CONNECT (0x01) supported
             clientSocket
                 .add(const [0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
             cleanup();
@@ -610,14 +748,12 @@ function FindProxyForURL(url, host) {
           int headerLen = 0;
 
           if (atyp == 0x01) {
-            // IPv4: 4 bytes + 2 bytes port
             if (buffer.length < 10) return;
             targetHost =
                 '${buffer[4]}.${buffer[5]}.${buffer[6]}.${buffer[7]}';
             targetPort = (buffer[8] << 8) | buffer[9];
             headerLen = 10;
           } else if (atyp == 0x03) {
-            // Domain name
             if (buffer.length < 5) return;
             final domainLen = buffer[4];
             if (buffer.length < 5 + domainLen + 2) return;
@@ -627,7 +763,6 @@ function FindProxyForURL(url, host) {
                 (buffer[5 + domainLen] << 8) | buffer[5 + domainLen + 1];
             headerLen = 5 + domainLen + 2;
           } else if (atyp == 0x04) {
-            // IPv6: 16 bytes + 2 bytes port
             if (buffer.length < 22) return;
             final parts = <String>[];
             for (int i = 0; i < 16; i += 2) {
@@ -654,7 +789,6 @@ function FindProxyForURL(url, host) {
               timeout: const Duration(seconds: 10),
             );
 
-            // SOCKS5 Success reply
             clientSocket.add(const [
               0x05,
               0x00,

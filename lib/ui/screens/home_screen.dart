@@ -6,6 +6,7 @@ import '../../core/lan_discovery.dart';
 import '../../core/network_detector.dart';
 import '../../core/platform_bridge.dart';
 import '../../core/proxy_engine.dart';
+import '../../core/qr_pairing_helper.dart';
 import '../widgets/glass_card.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -17,6 +18,7 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   int _selectedTabIndex = 0;
+  bool _isMiniTrayMode = false;
 
   late final ProxyEngine _proxyEngine;
   late final LanDiscoveryService _lanDiscovery;
@@ -30,11 +32,20 @@ class _HomeScreenState extends State<HomeScreen> {
   final TextEditingController _dataLimitMbCtrl =
       TextEditingController(text: '0');
 
+  // Module 12: Security PIN & Manual Approval controls
+  final TextEditingController _senderPinCtrl = TextEditingController(text: '');
+  bool _requireManualApproval = false;
+
+  // Module 10: Wi-Fi Direct Repeater state
+  WifiDirectGroupInfo? _wifiDirectInfo;
+  bool _isStartingWifiDirect = false;
+
   // Receiver (Client) controllers
   final TextEditingController _clientHostCtrl =
       TextEditingController(text: '192.168.43.1');
   final TextEditingController _clientPortCtrl =
       TextEditingController(text: '10808');
+  final TextEditingController _clientPinCtrl = TextEditingController(text: '');
   bool _isClientConnected = false;
   bool _isTestingTunnel = false;
   ProxyTestResult? _lastTestResult;
@@ -64,8 +75,10 @@ class _HomeScreenState extends State<HomeScreen> {
     _httpPortCtrl.dispose();
     _socksPortCtrl.dispose();
     _dataLimitMbCtrl.dispose();
+    _senderPinCtrl.dispose();
     _clientHostCtrl.dispose();
     _clientPortCtrl.dispose();
+    _clientPinCtrl.dispose();
     super.dispose();
   }
 
@@ -79,6 +92,30 @@ class _HomeScreenState extends State<HomeScreen> {
         _selectedHostIp = list.first.ip;
       }
     });
+  }
+
+  Future<void> _toggleWifiDirectHotspot() async {
+    if (_wifiDirectInfo?.active == true) {
+      await PlatformBridge.stopWifiDirectHotspot();
+      setState(() {
+        _wifiDirectInfo = null;
+      });
+      _showSnack('هات‌اسپات مستقیم Wi-Fi Direct متوقف شد.');
+      return;
+    }
+
+    setState(() => _isStartingWifiDirect = true);
+    final info = await PlatformBridge.startWifiDirectHotspot();
+    if (!mounted) return;
+    setState(() {
+      _isStartingWifiDirect = false;
+      _wifiDirectInfo = info;
+      if (info.active) {
+        _selectedHostIp = info.ip;
+      }
+    });
+    await _refreshNetworkInterfaces();
+    _showSnack(info.message, isError: !info.active);
   }
 
   Future<void> _toggleSenderServer() async {
@@ -96,6 +133,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final httpPort = int.tryParse(_httpPortCtrl.text.trim()) ?? 10808;
     final socksPort = int.tryParse(_socksPortCtrl.text.trim()) ?? 10809;
     final limitMb = int.tryParse(_dataLimitMbCtrl.text.trim()) ?? 0;
+    final pin = _senderPinCtrl.text.trim();
     _proxyEngine.dataLimitBytes = limitMb > 0 ? limitMb * 1024 * 1024 : 0;
 
     try {
@@ -103,11 +141,14 @@ class _HomeScreenState extends State<HomeScreen> {
         displayHost: _selectedHostIp,
         httpPort: httpPort,
         socksPort: socksPort,
+        pin: pin,
+        manualApproval: _requireManualApproval,
       );
       await _lanDiscovery.startBroadcasting(
         hostIp: _selectedHostIp,
         httpPort: httpPort,
         socksPort: socksPort,
+        pinRequired: pin.isNotEmpty,
       );
       await PlatformBridge.startAndroidForegroundService(
         host: _selectedHostIp,
@@ -127,6 +168,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _toggleClientConnection() async {
     final host = _clientHostCtrl.text.trim();
     final port = int.tryParse(_clientPortCtrl.text.trim()) ?? 10808;
+    final pin = _clientPinCtrl.text.trim();
 
     if (_isClientConnected) {
       if (Platform.isWindows) {
@@ -144,6 +186,19 @@ class _HomeScreenState extends State<HomeScreen> {
     if (host.isEmpty) {
       _showSnack('لطفاً آدرس IP دستگاه فرستنده را وارد کنید.', isError: true);
       return;
+    }
+
+    // If PIN is provided, authenticate with the Sender first
+    if (pin.isNotEmpty) {
+      final (authOk, authMsg) = await PlatformBridge.authenticatePinWithSender(
+        host: host,
+        httpPort: port,
+        pin: pin,
+      );
+      if (!authOk) {
+        _showSnack(authMsg, isError: true);
+        return;
+      }
     }
 
     if (Platform.isWindows) {
@@ -170,10 +225,10 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         _isClientConnected = ok;
       });
-      _showSnack('حالت گیرنده روی $host:$port فعال شد. در حال تست تونل...');
+      _showSnack(
+          'تونل سراسری VpnService اندروید روی $host:$port فعال شد. در حال تست تونل...');
       _runTunnelTest();
     } else {
-      // iOS / macOS / Linux
       final pacUrl = 'http://$host:$port/proxy.pac';
       await Clipboard.setData(ClipboardData(text: pacUrl));
       setState(() {
@@ -202,6 +257,120 @@ class _HomeScreenState extends State<HomeScreen> {
       _isTestingTunnel = false;
       _lastTestResult = result;
     });
+  }
+
+  // Module 8: Smart QR & Pairing URI Scanner Dialog
+  void _showQrScannerAndPairingDialog() {
+    final qrInputCtrl = TextEditingController();
+    showDialog(
+      context: context,
+      builder: (ctx) {
+        return Directionality(
+          textDirection: TextDirection.rtl,
+          child: Dialog(
+            backgroundColor: Colors.transparent,
+            child: GlassCard(
+              borderColor: TunSpotColors.accentCyan.withOpacity(0.5),
+              padding: const EdgeInsets.all(22),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Row(
+                    children: [
+                      Icon(Icons.qr_code_scanner,
+                          color: TunSpotColors.accentOrange, size: 24),
+                      SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'اسکن کد QR یا ورود لینک اتصال سریع',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 16.5,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  const Text(
+                    'اگر کد QR گوشی فرستنده را با دوربین گوشی یا برنامه بارکدخوان اسکن کرده‌اید، دکمه «خواندن خودکار از کلیپ‌بورد» را بزنید یا کد جفت‌سازی را وارد کنید:',
+                    style: TextStyle(
+                      color: TunSpotColors.textSecondary,
+                      fontSize: 12.5,
+                      height: 1.5,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  TextField(
+                    controller: qrInputCtrl,
+                    textDirection: TextDirection.ltr,
+                    style: const TextStyle(
+                        color: Colors.white, fontFamily: 'monospace'),
+                    decoration: _inputDecoration(
+                        'tunspot://192.168.43.1:10808?pin=1234'),
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: () async {
+                            final data =
+                                await Clipboard.getData(Clipboard.kTextPlain);
+                            final txt = data?.text?.trim() ?? '';
+                            if (txt.isNotEmpty) {
+                              qrInputCtrl.text = txt;
+                            }
+                          },
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: TunSpotColors.accentCyan,
+                            side: const BorderSide(
+                                color: TunSpotColors.accentCyan),
+                          ),
+                          icon: const Icon(Icons.content_paste, size: 17),
+                          label: const Text('خواندن از کلیپ‌بورد'),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: () {
+                            final parsed =
+                                QrPairingHelper.parse(qrInputCtrl.text);
+                            if (parsed == null) {
+                              _showSnack(
+                                  'فرمت لینک یا کد واردشده معتبر نیست.',
+                                  isError: true);
+                              return;
+                            }
+                            setState(() {
+                              _clientHostCtrl.text = parsed.host;
+                              _clientPortCtrl.text = parsed.httpPort.toString();
+                              if (parsed.pin.isNotEmpty) {
+                                _clientPinCtrl.text = parsed.pin;
+                              }
+                            });
+                            Navigator.of(ctx).pop();
+                            _toggleClientConnection();
+                          },
+                          style: FilledButton.styleFrom(
+                            backgroundColor: TunSpotColors.accentOrange,
+                          ),
+                          icon: const Icon(Icons.bolt, size: 18),
+                          label: const Text('تایید و اتصال'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
   }
 
   void _copyText(String text, String label) {
@@ -246,7 +415,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
                 const SizedBox(height: 8),
-                Text(
+                const Text(
                   'دستگاه دوم را به وای‌فای هات‌اسپات وصل کنید و این کد را اسکن کنید',
                   textAlign: TextAlign.center,
                   style: TextStyle(
@@ -269,7 +438,11 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 const SizedBox(height: 16),
                 SelectableText(
-                  '${_proxyEngine.displayHost}:${_proxyEngine.httpPort}',
+                  QrPairingHelper.generateQuickCode(
+                    host: _proxyEngine.displayHost,
+                    httpPort: _proxyEngine.httpPort,
+                    pin: _proxyEngine.securityPin,
+                  ),
                   style: const TextStyle(
                     color: TunSpotColors.accentOrange,
                     fontSize: 18,
@@ -287,16 +460,28 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
                 const SizedBox(height: 18),
-                FilledButton.icon(
-                  onPressed: () => Navigator.of(ctx).pop(),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: TunSpotColors.accentOrange,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: () => _copyText(
+                          _proxyEngine.pairingUri, 'لینک کامل اتصال QR'),
+                      icon: const Icon(Icons.copy, size: 16),
+                      label: const Text('کپی لینک QR'),
                     ),
-                  ),
-                  icon: const Icon(Icons.check),
-                  label: const Text('بستن'),
+                    const SizedBox(width: 10),
+                    FilledButton.icon(
+                      onPressed: () => Navigator.of(ctx).pop(),
+                      style: FilledButton.styleFrom(
+                        backgroundColor: TunSpotColors.accentOrange,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                      icon: const Icon(Icons.check),
+                      label: const Text('بستن'),
+                    ),
+                  ],
                 ),
               ],
             ),
@@ -314,7 +499,6 @@ class _HomeScreenState extends State<HomeScreen> {
         backgroundColor: TunSpotColors.bgDark,
         body: Stack(
           children: [
-            // Glowing 3D Glassmorphism Ambient Orbs
             Positioned(
               top: -90,
               right: -70,
@@ -339,33 +523,135 @@ class _HomeScreenState extends State<HomeScreen> {
                 size: 240,
               ),
             ),
-
-            // Main Content
             SafeArea(
               child: Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 920),
-                  child: Column(
-                    children: [
-                      _buildTopHeader(),
-                      _buildNavigationPills(),
-                      Expanded(
-                        child: IndexedStack(
-                          index: _selectedTabIndex,
+                  child: _isMiniTrayMode
+                      ? _buildMiniTrayView()
+                      : Column(
                           children: [
-                            _buildSenderTab(),
-                            _buildReceiverTab(),
-                            _buildGuideAndLogsTab(),
+                            _buildTopHeader(),
+                            _buildNavigationPills(),
+                            Expanded(
+                              child: IndexedStack(
+                                index: _selectedTabIndex,
+                                children: [
+                                  _buildSenderTab(),
+                                  _buildReceiverTab(),
+                                  _buildGuideAndLogsTab(),
+                                ],
+                              ),
+                            ),
                           ],
                         ),
-                      ),
-                    ],
-                  ),
                 ),
               ),
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  // Module 11: Windows / Desktop Compact Mini-Tray Controller View
+  Widget _buildMiniTrayView() {
+    final running = _proxyEngine.isRunning;
+    return Padding(
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          GlassCard(
+            borderColor: TunSpotColors.accentCyan.withOpacity(0.45),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.shield_rounded,
+                        color: TunSpotColors.accentOrange, size: 28),
+                    const SizedBox(width: 10),
+                    const Expanded(
+                      child: Text(
+                        'TunSpot Mini-Tray (حالت فشرده دسکتاپ)',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: 16,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                    TextButton.icon(
+                      onPressed: () => setState(() => _isMiniTrayMode = false),
+                      icon: const Icon(Icons.open_in_full, size: 16),
+                      label: const Text('بازگشت به نمای کامل'),
+                    ),
+                  ],
+                ),
+                const Divider(color: Colors.white12, height: 22),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceAround,
+                  children: [
+                    Text(
+                      '⬇ دانلود: ${formatBytes(_proxyEngine.downloadSpeedBps)}/s',
+                      style: const TextStyle(
+                          color: TunSpotColors.accentCyan,
+                          fontWeight: FontWeight.bold),
+                    ),
+                    Text(
+                      '⬆ آپلود: ${formatBytes(_proxyEngine.uploadSpeedBps)}/s',
+                      style: const TextStyle(
+                          color: TunSpotColors.accentOrange,
+                          fontWeight: FontWeight.bold),
+                    ),
+                    Text(
+                      'دستگاه‌ها: ${_proxyEngine.activeClientsCount}',
+                      style: const TextStyle(color: Colors.white70),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: _toggleSenderServer,
+                        style: FilledButton.styleFrom(
+                          backgroundColor: running
+                              ? TunSpotColors.dangerRed
+                              : TunSpotColors.accentOrange,
+                        ),
+                        icon: Icon(
+                            running ? Icons.stop : Icons.wifi_tethering),
+                        label: Text(running
+                            ? 'توقف فرستنده هات‌اسپات'
+                            : 'روشن کردن فرستنده'),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: OutlinedButton.icon(
+                        onPressed: _toggleClientConnection,
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: TunSpotColors.accentCyan,
+                          side: const BorderSide(
+                              color: TunSpotColors.accentCyan),
+                        ),
+                        icon: Icon(_isClientConnected
+                            ? Icons.link_off
+                            : Icons.laptop_windows),
+                        label: Text(_isClientConnected
+                            ? 'قطع پروکسی ویندوز'
+                            : 'اتصال گیرنده ویندوز'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
@@ -433,7 +719,24 @@ class _HomeScreenState extends State<HomeScreen> {
                         letterSpacing: 0.5,
                       ),
                     ),
-                    const SizedBox(width: 10),
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: TunSpotColors.accentOrange.withOpacity(0.18),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: const Text(
+                        'v2.0 Pro',
+                        style: TextStyle(
+                          color: TunSpotColors.accentOrange,
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
                     Container(
                       padding: const EdgeInsets.symmetric(
                           horizontal: 10, vertical: 3),
@@ -472,6 +775,12 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ],
             ),
+          ),
+          IconButton(
+            onPressed: () => setState(() => _isMiniTrayMode = true),
+            tooltip: 'حالت مینی‌ترِی (Mini-Tray)',
+            icon: const Icon(Icons.picture_in_picture_alt_rounded,
+                color: TunSpotColors.accentOrange),
           ),
           IconButton(
             onPressed: _refreshNetworkInterfaces,
@@ -587,7 +896,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         Text(
                           running
                               ? 'تمام دستگاه‌های متصل به وای‌فای هات‌اسپات می‌توانند از تونل VPN شما عبور کنند.'
-                              : '۱. ابتدا VPN و هات‌اسپات دستگاه خود را روشن کنید.\n۲. دکمه مقابل را بزنید تا موتور پروکسی TunSpot فعال شود.',
+                              : '۱. ابتدا VPN و هات‌اسپات (یا Wi-Fi Direct پایین) را روشن کنید.\n۲. دکمه مقابل را بزنید تا موتور پروکسی TunSpot فعال شود.',
                           style: const TextStyle(
                             color: TunSpotColors.textSecondary,
                             fontSize: 13,
@@ -713,10 +1022,13 @@ class _HomeScreenState extends State<HomeScreen> {
               child: _buildMetricCard(
                 title: 'دستگاه‌های متصل',
                 value: '${_proxyEngine.activeClientsCount} دستگاه',
-                subtitle:
-                    '${_proxyEngine.totalActiveConnections} اتصال همزمان',
+                subtitle: _proxyEngine.pendingApprovalCount > 0
+                    ? '${_proxyEngine.pendingApprovalCount} منتظر تایید شما!'
+                    : '${_proxyEngine.totalActiveConnections} اتصال همزمان',
                 icon: Icons.devices_rounded,
-                accent: TunSpotColors.successGreen,
+                accent: _proxyEngine.pendingApprovalCount > 0
+                    ? TunSpotColors.accentAmber
+                    : TunSpotColors.successGreen,
               ),
             ),
           ],
@@ -724,17 +1036,117 @@ class _HomeScreenState extends State<HomeScreen> {
 
         const SizedBox(height: 14),
 
-        // Hotspot Network & Port Configuration Card
+        // Module 10: Wi-Fi Direct Hotspot Repeater Card
+        GlassCard(
+          borderColor: _wifiDirectInfo?.active == true
+              ? TunSpotColors.successGreen.withOpacity(0.5)
+              : Colors.white12,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  const Icon(Icons.router_rounded,
+                      color: TunSpotColors.accentOrange, size: 22),
+                  const SizedBox(width: 8),
+                  const Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'هات‌اسپات مستقیم Wi-Fi Direct (تکرارکننده وای‌فای + VPN)',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 15,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                        Text(
+                          'اشتراک‌گذاری VPN حتی زمانی که گوشی شما به مودم وای‌فای خانه وصل است',
+                          style: TextStyle(
+                            color: TunSpotColors.textSecondary,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: _isStartingWifiDirect
+                        ? null
+                        : _toggleWifiDirectHotspot,
+                    icon: Icon(_wifiDirectInfo?.active == true
+                        ? Icons.stop_circle_outlined
+                        : Icons.wifi_channel),
+                    label: Text(_wifiDirectInfo?.active == true
+                        ? 'خاموش کردن'
+                        : 'ساخت هات‌اسپات'),
+                  ),
+                ],
+              ),
+              if (_wifiDirectInfo?.active == true) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Colors.black26,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                        color: TunSpotColors.accentCyan.withOpacity(0.35)),
+                  ),
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'نام وای‌فای (SSID): ${_wifiDirectInfo!.ssid}',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.bold,
+                              fontFamily: 'monospace',
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'رمز وای‌فای: ${_wifiDirectInfo!.password}   |   IP: ${_wifiDirectInfo!.ip}',
+                            style: const TextStyle(
+                              color: TunSpotColors.accentCyan,
+                              fontSize: 12.5,
+                              fontFamily: 'monospace',
+                            ),
+                          ),
+                        ],
+                      ),
+                      IconButton(
+                        onPressed: () => _copyText(
+                            _wifiDirectInfo!.password, 'رمز وای‌فای Direct'),
+                        icon: const Icon(Icons.copy,
+                            color: TunSpotColors.accentOrange, size: 18),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+
+        const SizedBox(height: 14),
+
+        // Hotspot Network, Ports & Module 12 Security Configuration Card
         GlassCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Row(
                 children: [
-                  Icon(Icons.tune, color: TunSpotColors.accentCyan, size: 20),
+                  Icon(Icons.security_rounded,
+                      color: TunSpotColors.accentCyan, size: 20),
                   SizedBox(width: 8),
                   Text(
-                    'تنظیمات شبکه هات‌اسپات و پورت‌ها',
+                    'تنظیمات شبکه، پورت‌ها و امنیت هات‌اسپات (PIN)',
                     style: TextStyle(
                       color: Colors.white,
                       fontSize: 15.5,
@@ -748,7 +1160,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 value: _selectedHostIp,
                 dropdownColor: TunSpotColors.bgNavy,
                 style: const TextStyle(color: Colors.white, fontSize: 14),
-                decoration: _inputDecoration('آدرس IP هات‌اسپات (تشخیص خودکار)'),
+                decoration:
+                    _inputDecoration('آدرس IP هات‌اسپات (تشخیص خودکار)'),
                 items: _detectedAddresses
                     .map(
                       (addr) => DropdownMenuItem<String>(
@@ -777,7 +1190,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       decoration: _inputDecoration('پورت HTTP / PAC'),
                     ),
                   ),
-                  const SizedBox(width: 12),
+                  const SizedBox(width: 10),
                   Expanded(
                     child: TextField(
                       controller: _socksPortCtrl,
@@ -787,13 +1200,51 @@ class _HomeScreenState extends State<HomeScreen> {
                       decoration: _inputDecoration('پورت SOCKS5'),
                     ),
                   ),
-                  const SizedBox(width: 12),
+                  const SizedBox(width: 10),
                   Expanded(
                     child: TextField(
                       controller: _dataLimitMbCtrl,
                       keyboardType: TextInputType.number,
                       style: const TextStyle(color: Colors.white),
-                      decoration: _inputDecoration('سقف حجم (MB - ۰=نامحدود)'),
+                      decoration: _inputDecoration('سقف حجم (MB)'),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _senderPinCtrl,
+                      enabled: !running,
+                      keyboardType: TextInputType.number,
+                      style: const TextStyle(color: Colors.white),
+                      decoration: _inputDecoration(
+                          'رمز امنیتی PIN (اختیاری - مثلاً 1234)'),
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      activeColor: TunSpotColors.accentOrange,
+                      title: const Text(
+                        'تایید دستی دستگاه جدید',
+                        style: TextStyle(color: Colors.white, fontSize: 13),
+                      ),
+                      subtitle: const Text(
+                        'اجازه اتصال با تایید شما',
+                        style: TextStyle(
+                            color: TunSpotColors.textSecondary, fontSize: 11),
+                      ),
+                      value: _requireManualApproval,
+                      onChanged: (val) {
+                        setState(() {
+                          _requireManualApproval = val;
+                          _proxyEngine.requireManualApproval = val;
+                        });
+                      },
                     ),
                   ),
                 ],
@@ -862,7 +1313,9 @@ class _HomeScreenState extends State<HomeScreen> {
                       border: Border.all(
                         color: client.isBlocked
                             ? TunSpotColors.dangerRed.withOpacity(0.5)
-                            : Colors.white12,
+                            : (client.isPendingApproval
+                                ? TunSpotColors.accentAmber.withOpacity(0.7)
+                                : Colors.white12),
                       ),
                     ),
                     child: Row(
@@ -870,23 +1323,48 @@ class _HomeScreenState extends State<HomeScreen> {
                         Icon(
                           client.isBlocked
                               ? Icons.block
-                              : Icons.phone_android_rounded,
+                              : (client.isPendingApproval
+                                  ? Icons.hourglass_top_rounded
+                                  : Icons.phone_android_rounded),
                           color: client.isBlocked
                               ? TunSpotColors.dangerRed
-                              : TunSpotColors.accentCyan,
+                              : (client.isPendingApproval
+                                  ? TunSpotColors.accentAmber
+                                  : TunSpotColors.accentCyan),
                         ),
                         const SizedBox(width: 12),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                client.ip,
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontWeight: FontWeight.bold,
-                                  fontFamily: 'monospace',
-                                ),
+                              Row(
+                                children: [
+                                  Text(
+                                    client.ip,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontWeight: FontWeight.bold,
+                                      fontFamily: 'monospace',
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  if (!client.isAuthorized)
+                                    const Text(
+                                      '🔒 منتظر کد PIN',
+                                      style: TextStyle(
+                                        color: TunSpotColors.accentAmber,
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                  if (client.isPendingApproval)
+                                    const Text(
+                                      '⏳ منتظر تایید دستی شما',
+                                      style: TextStyle(
+                                        color: TunSpotColors.accentAmber,
+                                        fontSize: 11,
+                                      ),
+                                    ),
+                                ],
                               ),
                               Text(
                                 'دانلود: ${formatBytes(client.bytesDownloaded)} | آپلود: ${formatBytes(client.bytesUploaded)} | اتصالات فعال: ${client.activeConnections}',
@@ -898,6 +1376,21 @@ class _HomeScreenState extends State<HomeScreen> {
                             ],
                           ),
                         ),
+                        if (client.isPendingApproval || !client.isAuthorized)
+                          Padding(
+                            padding: const EdgeInsets.only(left: 6),
+                            child: FilledButton(
+                              onPressed: () =>
+                                  _proxyEngine.approveClient(client.ip),
+                              style: FilledButton.styleFrom(
+                                backgroundColor: TunSpotColors.successGreen,
+                              ),
+                              child: const Text(
+                                'تایید اتصال',
+                                style: TextStyle(fontSize: 12),
+                              ),
+                            ),
+                          ),
                         FilledButton.tonal(
                           onPressed: () =>
                               _proxyEngine.toggleBlockClient(client.ip),
@@ -956,17 +1449,24 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
                   ),
-                  TextButton.icon(
+                  FilledButton.tonalIcon(
+                    onPressed: _showQrScannerAndPairingDialog,
+                    icon: const Icon(Icons.qr_code_scanner, size: 17),
+                    label: const Text('اسکن QR / لینک'),
+                  ),
+                  const SizedBox(width: 6),
+                  IconButton(
                     onPressed: () => _lanDiscovery.startListening(),
-                    icon: const Icon(Icons.refresh, size: 16),
-                    label: const Text('جستجوی مجدد'),
+                    tooltip: 'جستجوی مجدد',
+                    icon: const Icon(Icons.refresh,
+                        color: TunSpotColors.accentCyan),
                   ),
                 ],
               ),
               const SizedBox(height: 8),
               if (hosts.isEmpty)
                 const Text(
-                  'در حال اسکن شبکه وای‌فای برای پیدا کردن دستگاه فرستنده... (یا آدرس IP را در کادر پایین وارد کنید)',
+                  'در حال اسکن شبکه وای‌فای برای پیدا کردن دستگاه فرستنده... (می‌توانید دکمه «اسکن QR / لینک» را بزنید یا آدرس IP را وارد کنید)',
                   style: TextStyle(
                     color: TunSpotColors.textSecondary,
                     fontSize: 13,
@@ -986,15 +1486,19 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                     child: Row(
                       children: [
-                        const Icon(Icons.wifi_tethering,
-                            color: TunSpotColors.accentOrange),
+                        Icon(
+                          h.pinRequired
+                              ? Icons.lock_outline_rounded
+                              : Icons.wifi_tethering,
+                          color: TunSpotColors.accentOrange,
+                        ),
                         const SizedBox(width: 12),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                h.deviceName,
+                                '${h.deviceName} ${h.pinRequired ? "(محافظت‌شده با PIN)" : ""}',
                                 style: const TextStyle(
                                   color: Colors.white,
                                   fontWeight: FontWeight.bold,
@@ -1040,7 +1544,7 @@ class _HomeScreenState extends State<HomeScreen> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                'اتصال به هات‌اسپات VPN (ویندوز، اندروید و آیفون)',
+                'اتصال به هات‌اسپات VPN (ویندوز، اندروید VpnService و آیفون)',
                 style: TextStyle(
                   color: Colors.white,
                   fontSize: 16,
@@ -1051,7 +1555,7 @@ class _HomeScreenState extends State<HomeScreen> {
               Text(
                 Platform.isWindows
                     ? 'در نسخه ویندوز، با زدن دکمه زیر، پروکسی کل سیستم‌عامل ویندوز به صورت خودکار روی VPN گوشی تنظیم می‌شود.'
-                    : 'آدرس IP و پورت نمایش داده شده روی گوشی فرستنده را وارد کنید تا تونل برقرار شود.',
+                    : 'در اندروید، سرویس TunSpotVpnService تمام ترافیک گوشی شما را از طریق هات‌اسپات تونل می‌کند.',
                 style: const TextStyle(
                   color: TunSpotColors.textSecondary,
                   fontSize: 13,
@@ -1066,11 +1570,11 @@ class _HomeScreenState extends State<HomeScreen> {
                       controller: _clientHostCtrl,
                       style: const TextStyle(
                           color: Colors.white, fontFamily: 'monospace'),
-                      decoration:
-                          _inputDecoration('آدرس IP فرستنده (مثلاً 192.168.43.1)'),
+                      decoration: _inputDecoration(
+                          'آدرس IP فرستنده (192.168.43.1)'),
                     ),
                   ),
-                  const SizedBox(width: 12),
+                  const SizedBox(width: 10),
                   Expanded(
                     child: TextField(
                       controller: _clientPortCtrl,
@@ -1078,6 +1582,16 @@ class _HomeScreenState extends State<HomeScreen> {
                       style: const TextStyle(
                           color: Colors.white, fontFamily: 'monospace'),
                       decoration: _inputDecoration('پورت (10808)'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: TextField(
+                      controller: _clientPinCtrl,
+                      keyboardType: TextInputType.number,
+                      style: const TextStyle(
+                          color: Colors.white, fontFamily: 'monospace'),
+                      decoration: _inputDecoration('کد PIN (اختیاری)'),
                     ),
                   ),
                 ],
@@ -1105,7 +1619,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             ? 'قطع اتصال از هات‌اسپات VPN'
                             : (Platform.isWindows
                                 ? 'فعال‌سازی VPN روی کل ویندوز'
-                                : 'اتصال به هات‌اسپات VPN'),
+                                : 'اتصال تونل سراسری VPN'),
                         style: const TextStyle(
                           fontSize: 14.5,
                           fontWeight: FontWeight.bold,
@@ -1197,11 +1711,11 @@ class _HomeScreenState extends State<HomeScreen> {
       padding: const EdgeInsets.fromLTRB(20, 8, 20, 28),
       children: [
         GlassCard(
-          child: Column(
+          child: const Column(
             crossAxisAlignment: CrossAxisAlignment.start,
-            children: const [
+            children: [
               Text(
-                '📱 راهنمای اتصال در آیفون (iOS) و اندروید بدون برنامه',
+                '📱 راهنمای اتصال در آیفون (iOS)، ویندوز و اندروید',
                 style: TextStyle(
                   color: TunSpotColors.accentOrange,
                   fontSize: 15.5,
@@ -1210,10 +1724,10 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
               SizedBox(height: 8),
               Text(
-                '۱. به وای‌فای هات‌اسپات گوشی فرستنده وصل شوید.\n'
-                '۲. در آیفون وارد Settings > Wi-Fi شوید و روی آیکون (i) کنار نام وای‌فای بزنید.\n'
-                '۳. در پایین صفحه گزینه Configure Proxy را روی Automatic بگذارید و آدرس PAC نمایش‌داده‌شده در تب فرستنده (مثلاً http://192.168.43.1:10808/proxy.pac) را وارد و Save کنید.\n'
-                '۴. همچنین می‌توانید آدرس http://192.168.43.1:10808 را مستقیم در مرورگر سافاری یا کروم باز کنید!',
+                '۱. به وای‌فای هات‌اسپات (یا هات‌اسپات Wi-Fi Direct) گوشی فرستنده وصل شوید.\n'
+                '۲. اگر برنامه TunSpot را روی دستگاه دوم دارید، در تب «گیرنده» از رادار خودکار یا اسکن QR Code استفاده کنید.\n'
+                '۳. در آیفون بدون برنامه: وارد Settings > Wi-Fi شوید، روی (i) کنار وای‌فای بزنید، Configure Proxy را روی Automatic بگذارید و آدرس http://192.168.43.1:10808/proxy.pac را وارد کنید.\n'
+                '۴. اگر روی هات‌اسپات رمز PIN گذاشته‌اید، کافی است آدرس http://192.168.43.1:10808 را در مرورگر باز کنید و کد PIN را وارد نمایید.',
                 style: TextStyle(
                   color: TunSpotColors.textSecondary,
                   fontSize: 13,
@@ -1374,11 +1888,11 @@ class _HomeScreenState extends State<HomeScreen> {
       labelText: label,
       labelStyle: const TextStyle(
         color: TunSpotColors.textSecondary,
-        fontSize: 12.5,
+        fontSize: 12,
       ),
       filled: true,
       fillColor: Colors.black.withOpacity(0.28),
-      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
       enabledBorder: OutlineInputBorder(
         borderRadius: BorderRadius.circular(13),
         borderSide: const BorderSide(color: Colors.white12),

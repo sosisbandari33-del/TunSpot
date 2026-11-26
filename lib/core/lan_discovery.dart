@@ -7,6 +7,7 @@ class DiscoveredTunSpotHost {
   final int httpPort;
   final int socksPort;
   final String deviceName;
+  final bool pinRequired;
   DateTime lastSeen;
 
   DiscoveredTunSpotHost({
@@ -14,6 +15,7 @@ class DiscoveredTunSpotHost {
     required this.httpPort,
     required this.socksPort,
     required this.deviceName,
+    this.pinRequired = false,
     required this.lastSeen,
   });
 
@@ -38,6 +40,7 @@ class LanDiscoveryService {
     required String hostIp,
     required int httpPort,
     required int socksPort,
+    bool pinRequired = false,
   }) async {
     stopBroadcasting();
 
@@ -51,6 +54,7 @@ class LanDiscoveryService {
         'host': hostIp,
         'httpPort': httpPort,
         'socksPort': socksPort,
+        'pinRequired': pinRequired,
         'deviceName': Platform.localHostname,
       }));
 
@@ -113,12 +117,14 @@ class LanDiscoveryService {
                   int.tryParse(data['socksPort'].toString()) ?? 10809;
               final deviceName =
                   (data['deviceName'] ?? 'TunSpot Host').toString();
+              final pinRequired = data['pinRequired'] == true;
 
               _registerHost(
                 host: host,
                 httpPort: httpPort,
                 socksPort: socksPort,
                 deviceName: deviceName,
+                pinRequired: pinRequired,
               );
             }
           } catch (_) {}
@@ -126,7 +132,6 @@ class LanDiscoveryService {
       });
     } catch (_) {}
 
-    // Also run active gateway HTTP probe every 4 seconds (works even when OEM hotspots block UDP broadcast)
     _probeCommonHotspotGateways(defaultHttpPort);
     _probeTimer = Timer.periodic(
       const Duration(seconds: 4),
@@ -143,10 +148,10 @@ class LanDiscoveryService {
 
   Future<void> _probeCommonHotspotGateways(int port) async {
     final candidates = <String>{
-      '192.168.43.1', // Android standard hotspot
-      '192.168.49.1', // Wi-Fi Direct hotspot
-      '192.168.137.1', // Windows Mobile Hotspot
-      '172.20.10.1', // iOS Personal Hotspot
+      '192.168.43.1',
+      '192.168.49.1',
+      '192.168.137.1',
+      '172.20.10.1',
     };
 
     try {
@@ -185,6 +190,7 @@ class LanDiscoveryService {
             httpPort: int.tryParse(data['httpPort'].toString()) ?? port,
             socksPort: int.tryParse(data['socksPort'].toString()) ?? 10809,
             deviceName: 'هات‌اسپات متصل ($ip)',
+            pinRequired: data['pinRequired'] == true,
           );
         }
       }
@@ -199,12 +205,14 @@ class LanDiscoveryService {
     required int httpPort,
     required int socksPort,
     required String deviceName,
+    bool pinRequired = false,
   }) {
     final item = DiscoveredTunSpotHost(
       host: host,
       httpPort: httpPort,
       socksPort: socksPort,
       deviceName: deviceName,
+      pinRequired: pinRequired,
       lastSeen: DateTime.now(),
     );
     discoveredHosts[item.key] = item;
