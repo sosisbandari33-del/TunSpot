@@ -1,11 +1,15 @@
-name: TunSpot Multi-Platform Build (Android, Windows, iOS)
+name: TunSpot Multi-Platform Build & Release
 
 on:
   push:
     branches: [ "main" ]
+    tags: [ "v*" ]
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-android:
@@ -38,13 +42,15 @@ jobs:
         run: |
           flutter pub get
           flutter build apk --release --no-tree-shake-icons
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-release.apk dist/TunSpot-v2.0.0-Android.apk
       - uses: actions/upload-artifact@v4
         with:
           name: TunSpot-Android-APK
-          path: build/app/outputs/flutter-apk/app-release.apk
+          path: dist/TunSpot-v2.0.0-Android.apk
 
   build-windows:
-    name: Build Windows Desktop (.exe)
+    name: Build Windows Desktop (.zip)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -59,17 +65,20 @@ jobs:
           flutter config --enable-windows-desktop
           flutter create --platforms=windows --org com.tunspot.app --project-name tunspot .
           Copy-Item -Recurse -Force "$env:TEMP\tunspot_backup\*" .
-      - name: Install dependencies & Build Windows Release
+      - name: Install dependencies, Build Windows Release & Create ZIP
+        shell: pwsh
         run: |
           flutter pub get
           flutter build windows --release --no-tree-shake-icons
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Compress-Archive -Path "build\windows\x64\runner\Release\*" -DestinationPath "dist\TunSpot-v2.0.0-Windows-x64.zip" -Force
       - uses: actions/upload-artifact@v4
         with:
           name: TunSpot-Windows-x64
-          path: build/windows/x64/runner/Release/
+          path: dist/TunSpot-v2.0.0-Windows-x64.zip
 
   build-ios:
-    name: Build iOS (Unsigned .app)
+    name: Build iOS (Unsigned .ipa)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -82,11 +91,37 @@ jobs:
           cp -r lib test pubspec.yaml analysis_options.yaml assets /tmp/tunspot_backup/
           flutter create --platforms=ios --org com.tunspot.app --project-name tunspot .
           cp -r /tmp/tunspot_backup/* .
-      - name: Install dependencies & Build iOS Release
+      - name: Install dependencies, Build iOS & Package Unsigned IPA
         run: |
           flutter pub get
           flutter build ios --release --no-codesign --no-tree-shake-icons
+          mkdir -p Payload dist
+          cp -r build/ios/iphoneos/Runner.app Payload/
+          zip -r dist/TunSpot-v2.0.0-iOS-Unsigned.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
-          name: TunSpot-iOS-Unpackaged
-          path: build/ios/iphoneos/Runner.app
+          name: TunSpot-iOS-IPA
+          path: dist/TunSpot-v2.0.0-iOS-Unsigned.ipa
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-android, build-windows, build-ios]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Create GitHub Release with APK, Windows ZIP, and iOS IPA
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "TunSpot ${{ github.ref_name }} Pro (Android, Windows, iOS)"
+          body_path: RELEASE_NOTES.md
+          draft: false
+          prerelease: false
+          files: |
+            release-assets/TunSpot-v2.0.0-Android.apk
+            release-assets/TunSpot-v2.0.0-Windows-x64.zip
+            release-assets/TunSpot-v2.0.0-iOS-Unsigned.ipa

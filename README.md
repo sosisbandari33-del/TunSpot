@@ -5,6 +5,11 @@
   <p>اشتراک‌گذاری اینترنتِ VPN از طریق هات‌اسپات بین اندروید، آیفون و ویندوز (بدون نیاز به روت)</p>
 
   <p>
+    <a href="https://github.com/sosisbandari33-del/TunSpot/releases/latest">
+      <img src="https://img.shields.io/github/v/release/sosisbandari33-del/TunSpot?color=FF7A18&label=Download%20Latest%20Release&logo=github&style=for-the-badge" alt="Latest Release" />
+    </a>
+  </p>
+  <p>
     <img src="https://img.shields.io/badge/Platform-Android%20%7C%20iOS%20%7C%20Windows-02569B?logo=flutter" alt="Platforms" />
     <img src="https://img.shields.io/badge/Flutter-Cross--Platform-02569B?logo=flutter" alt="Flutter" />
     <img src="https://img.shields.io/badge/License-MIT-orange" alt="License" />
