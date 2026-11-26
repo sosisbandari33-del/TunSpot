@@ -1,4 +1,4 @@
-package com.tunspot.app
+package com.tunspot.app.tunspot
 
 import android.content.Intent
 import android.net.ProxyInfo

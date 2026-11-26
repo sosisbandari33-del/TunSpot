@@ -1,4 +1,4 @@
-package com.tunspot.app
+package com.tunspot.app.tunspot
 
 import android.app.Activity
 import android.content.Intent

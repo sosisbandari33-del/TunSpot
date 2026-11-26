@@ -1,4 +1,4 @@
-package com.tunspot.app
+package com.tunspot.app.tunspot
 
 import android.annotation.SuppressLint
 import android.content.Context

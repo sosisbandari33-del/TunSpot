@@ -26,14 +26,18 @@ jobs:
           cp -r lib test pubspec.yaml analysis_options.yaml assets /tmp/tunspot_backup/
           flutter create --platforms=android --org com.tunspot.app --project-name tunspot .
           cp -r /tmp/tunspot_backup/* .
-          mkdir -p android/app/src/main/kotlin/com/tunspot/app
-          cp native/android/*.kt android/app/src/main/kotlin/com/tunspot/app/
+          mkdir -p android/app/src/main/kotlin/com/tunspot/app/tunspot
+          cp native/android/*.kt android/app/src/main/kotlin/com/tunspot/app/tunspot/
           cp native/android/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
-      - name: Install dependencies, Generate App Icons & Build Release APK
+          for dir in android/app/src/main/res/mipmap-*; do
+            if [ -f "$dir/ic_launcher.png" ]; then
+              cp assets/images/logo.png "$dir/ic_launcher.png"
+            fi
+          done
+      - name: Install dependencies & Build Release APK
         run: |
           flutter pub get
-          dart run flutter_launcher_icons
-          flutter build apk --release
+          flutter build apk --release --no-tree-shake-icons
       - uses: actions/upload-artifact@v4
         with:
           name: TunSpot-Android-APK
@@ -55,11 +59,10 @@ jobs:
           flutter config --enable-windows-desktop
           flutter create --platforms=windows --org com.tunspot.app --project-name tunspot .
           Copy-Item -Recurse -Force "$env:TEMP\tunspot_backup\*" .
-      - name: Install dependencies, Generate App Icons & Build Windows Release
+      - name: Install dependencies & Build Windows Release
         run: |
           flutter pub get
-          dart run flutter_launcher_icons
-          flutter build windows --release
+          flutter build windows --release --no-tree-shake-icons
       - uses: actions/upload-artifact@v4
         with:
           name: TunSpot-Windows-x64
@@ -79,11 +82,10 @@ jobs:
           cp -r lib test pubspec.yaml analysis_options.yaml assets /tmp/tunspot_backup/
           flutter create --platforms=ios --org com.tunspot.app --project-name tunspot .
           cp -r /tmp/tunspot_backup/* .
-      - name: Install dependencies, Generate App Icons & Build iOS Release
+      - name: Install dependencies & Build iOS Release
         run: |
           flutter pub get
-          dart run flutter_launcher_icons
-          flutter build ios --release --no-codesign
+          flutter build ios --release --no-codesign --no-tree-shake-icons
       - uses: actions/upload-artifact@v4
         with:
           name: TunSpot-iOS-Unpackaged
