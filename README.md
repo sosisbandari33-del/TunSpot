@@ -18,6 +18,24 @@
 
 ---
 
+## ⚡ Quick Install via Windows CMD | نصب سریع با یک دستور در CMD
+
+در ویندوز نیازی به دانلود دستی نیست؛ کافی است **CMD** را باز کنید و دستور یک‌خطی زیر را کپی و اجرا کنید تا آخرین نسخه **TunSpot** به صورت خودکار دانلود، نصب، شورتکات دسکتاپ ساخته و اجرا شود:
+
+```cmd
+curl -fsSL https://raw.githubusercontent.com/sosisbandari33-del/TunSpot/main/install.cmd -o "%TEMP%\ts.cmd" && "%TEMP%\ts.cmd"
+```
+
+یا در **PowerShell**:
+
+```powershell
+irm https://raw.githubusercontent.com/sosisbandari33-del/TunSpot/main/install.ps1 | iex
+```
+
+*(پس از نصب، حتی می‌توانید در هر پنجره CMD جدید فقط کلمه `tunspot` را تایپ کنید تا برنامه باز شود!)*
+
+---
+
 ## ✨ Overview | معرفی پروژه
 
 **TunSpot** (**Tun**nel + Hot**Spot**) is a cross-platform utility built with **Flutter** and native platform channels (**Kotlin**, **Swift**, **C++/Win32**) that lets you share an active VPN connection over a Wi-Fi Hotspot without needing root or jailbreak access.
