@@ -56,11 +56,11 @@
 ## 🗺️ Roadmap | نقشه راه توسعه
 
 - [x] **Phase 0:** Branding, 3D Glassmorphism Logo, GitHub Repository & Roadmap
-- [ ] **Phase 1:** Flutter Multi-Platform Project Setup & Glassmorphism UI (Android, iOS, Windows)
-- [ ] **Phase 2:** Core Dart Proxy Engine (`HTTP CONNECT`, `SOCKS5`, `PAC` server & Hotspot IP detector)
-- [ ] **Phase 3:** QR Code Pairing & Local Network Auto-Discovery
-- [ ] **Phase 4:** Android Native Layer (`ForegroundService` & `VpnService`)
-- [ ] **Phase 5:** Windows System Proxy Integration & iOS Configuration Helper
-- [ ] **Phase 6:** GitHub Actions CI/CD (Automated `.apk`, `.exe`, and `.ipa` builds)
+- [x] **Phase 1:** Flutter Multi-Platform Project Setup & Glassmorphism UI (Android, iOS, Windows)
+- [x] **Phase 2:** Core Dart Proxy Engine (`HTTP CONNECT`, `SOCKS5`, `PAC` server & Hotspot IP detector)
+- [x] **Phase 3:** QR Code Pairing & Local Network Auto-Discovery
+- [x] **Phase 4:** Android Native Layer (`ForegroundService` & MethodChannel)
+- [x] **Phase 5:** Windows System Proxy Integration & iOS Configuration Helper
+- [x] **Phase 6:** GitHub Actions CI/CD (Automated `.apk`, `.exe`, and `.ipa` builds)
 
 📄 برای مطالعه جزئیات کامل معماری و نقشه راه فارسی، فایل [docs/ROADMAP.md](docs/ROADMAP.md) را ببینید.

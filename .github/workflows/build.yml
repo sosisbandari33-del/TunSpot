@@ -11,7 +11,6 @@ jobs:
   build-android:
     name: Build Android APK
     runs-on: ubuntu-latest
-    if: hashFiles('pubspec.yaml') != ''
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -21,38 +20,68 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
-      - run: flutter pub get
-      - run: flutter build apk --release
+      - name: Generate Android Platform Runner & Restore TunSpot Source
+        run: |
+          mkdir -p /tmp/tunspot_backup
+          cp -r lib test pubspec.yaml analysis_options.yaml /tmp/tunspot_backup/
+          flutter create --platforms=android --org com.tunspot.app --project-name tunspot .
+          cp -r /tmp/tunspot_backup/* .
+          mkdir -p android/app/src/main/kotlin/com/tunspot/app
+          cp native/android/*.kt android/app/src/main/kotlin/com/tunspot/app/
+          cp native/android/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+      - name: Install dependencies & Build Release APK
+        run: |
+          flutter pub get
+          flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
           name: TunSpot-Android-APK
           path: build/app/outputs/flutter-apk/app-release.apk
 
   build-windows:
-    name: Build Windows Desktop
+    name: Build Windows Desktop (.exe)
     runs-on: windows-latest
-    if: hashFiles('pubspec.yaml') != ''
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
-      - run: flutter config --enable-windows-desktop
-      - run: flutter pub get
-      - run: flutter build windows --release
+      - name: Generate Windows Platform Runner & Restore TunSpot Source
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:TEMP\tunspot_backup" | Out-Null
+          Copy-Item -Recurse -Force lib, test, pubspec.yaml, analysis_options.yaml "$env:TEMP\tunspot_backup\"
+          flutter config --enable-windows-desktop
+          flutter create --platforms=windows --org com.tunspot.app --project-name tunspot .
+          Copy-Item -Recurse -Force "$env:TEMP\tunspot_backup\*" .
+      - name: Install dependencies & Build Windows Release
+        run: |
+          flutter pub get
+          flutter build windows --release
       - uses: actions/upload-artifact@v4
         with:
           name: TunSpot-Windows-x64
           path: build/windows/x64/runner/Release/
 
   build-ios:
-    name: Build iOS (Unsigned IPA)
+    name: Build iOS (Unsigned .app)
     runs-on: macos-latest
-    if: hashFiles('pubspec.yaml') != ''
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
-      - run: flutter pub get
-      - run: flutter build ios --release --no-codesign
+      - name: Generate iOS Platform Runner & Restore TunSpot Source
+        run: |
+          mkdir -p /tmp/tunspot_backup
+          cp -r lib test pubspec.yaml analysis_options.yaml /tmp/tunspot_backup/
+          flutter create --platforms=ios --org com.tunspot.app --project-name tunspot .
+          cp -r /tmp/tunspot_backup/* .
+      - name: Install dependencies & Build iOS Release
+        run: |
+          flutter pub get
+          flutter build ios --release --no-codesign
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TunSpot-iOS-Unpackaged
+          path: build/ios/iphoneos/Runner.app
