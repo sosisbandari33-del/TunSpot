@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -20,7 +21,7 @@ class TunSpotForegroundService : Service() {
             PowerManager.PARTIAL_WAKE_LOCK,
             "TunSpot::HotspotProxyWakeLock"
         ).apply {
-            acquire(12 * 60 * 60 * 1000L) // Up to 12 hours continuous hotspot sharing
+            acquire(12 * 60 * 60 * 1000L)
         }
     }
 
@@ -38,14 +39,28 @@ class TunSpotForegroundService : Service() {
             val manager = getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(channel)
 
+            val iconRes = if (applicationInfo.icon != 0) {
+                applicationInfo.icon
+            } else {
+                android.R.drawable.ic_dialog_info
+            }
+
             val notification = Notification.Builder(this, channelId)
                 .setContentTitle("TunSpot VPN Hotspot Active")
                 .setContentText("Sharing VPN on $host:$port")
-                .setSmallIcon(android.R.drawable.stat_sys_tether_wifi)
+                .setSmallIcon(iconRes)
                 .setOngoing(true)
                 .build()
 
-            startForeground(10808, notification)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    10808,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(10808, notification)
+            }
         }
 
         return START_STICKY
